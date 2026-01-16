@@ -7,19 +7,20 @@ Copyright 2021-2022 Tamas K. Stenczel
 # python 2 madness
 try:
     ModuleNotFoundError
-except NameError: # pragma: no cover
+except NameError:  # pragma: no cover
     ModuleNotFoundError = ImportError
 
 try:
-    from ase.calculators.calculator import Calculator
+    from ase.calculators.calculator import Calculator, all_changes
     from ase import Atoms
     from ase import units
-except (ModuleNotFoundError, ImportError): # pragma: no cover
+except (ModuleNotFoundError, ImportError):  # pragma: no cover
     Calculator = None
     Atoms = None
     units = None
+    all_changes = None
 
-import os,sys
+import os, sys
 import importlib
 import json
 import numpy as np
@@ -28,6 +29,17 @@ from .engine import Engine, EngineError
 from .errors import CheckCoordError
 from .molecule import Molecule
 from .nifty import ang2bohr, bohr2ang, getWorkQueue, queue_up_src_dest
+
+# Optional: fairchem (UMA) support
+try:
+    from fairchem.core import pretrained_mlip
+    from fairchem.core.calculate.ase_calculator import FAIRChemCalculator
+    _HAS_FAIRCHEM = True
+except (ModuleNotFoundError, ImportError):  # pragma: no cover
+    pretrained_mlip = None
+    FAIRChemCalculator = None
+    _HAS_FAIRCHEM = False
+
 
 class EngineASE(Engine):
     def __init__(self, molecule: Molecule, calculator: Calculator):
@@ -47,10 +59,10 @@ class EngineASE(Engine):
         obj.ase_atoms.set_initial_charges(initial_charges)
         mult = kwargs.get("mult", 1)
         initial_spins = np.zeros(len(obj.ase_atoms))
-        initial_spins[0] = mult-1
+        initial_spins[0] = mult - 1
         obj.ase_atoms.set_initial_magnetic_moments(initial_spins)
         # This stores the needed information to re-create the Engine from strings (for example when using Work Queue)
-        obj.calculator_import_path = calculator.__module__+'.'+calculator.__name__
+        obj.calculator_import_path = calculator.__module__ + '.' + calculator.__name__
         obj.calculator_kwargs = kwargs
         return obj
 
@@ -117,13 +129,14 @@ class EngineASE(Engine):
 
         return {
             "energy": energy / units.Hartree,  # eV -> Ha
-            "gradient": - forces.flatten() / units.Hartree * units.Bohr  # eV/A -> Ha/Bohr
+            "gradient": -forces.flatten() / units.Hartree * units.Bohr  # eV/A -> Ha/Bohr
         }
 
     def calc_wq_new(self, coords, dirname):
         # Set up Work Queue object
         wq = getWorkQueue()
-        if not os.path.exists(dirname): os.makedirs(dirname)
+        if not os.path.exists(dirname):
+            os.makedirs(dirname)
         # Convert coordinates back to the xyz file
         self.M.xyzs[0] = coords.reshape(-1, 3) * bohr2ang
         self.M[0].write(os.path.join(dirname, "start.xyz"))
@@ -131,7 +144,10 @@ class EngineASE(Engine):
         in_files = [('%s/start.xyz' % dirname, 'start.xyz')]
         out_files = [('%s/ase_energy.txt' % dirname, 'ase_energy.txt'),
                      ('%s/ase_gradient.txt' % dirname, 'ase_gradient.txt')]
-        cmd="run-ase --nt 1 --ase-class=%s --ase-kwargs='%s' start.xyz" % (self.calculator_import_path, json.dumps(self.calculator_kwargs))
+        cmd = "run-ase --nt 1 --ase-class=%s --ase-kwargs='%s' start.xyz" % (
+            self.calculator_import_path,
+            json.dumps(self.calculator_kwargs),
+        )
         queue_up_src_dest(wq, cmd, in_files, out_files, verbose=False, print_time=600)
 
     def read_result(self, dirname, check_coord=None):
@@ -140,13 +156,13 @@ class EngineASE(Engine):
             read_xyz_success = False
             if os.path.exists(os.path.join(dirname, "start.xyz")):
                 try:
-                    read_xyz = Molecule(os.path.join(dirname, "start.xyz"), build_topology=False).xyzs[0].flatten()/bohr2ang
-                    # print("Successfully read xyz coordinates from", os.path.join(dirname, "start.xyz"))
+                    read_xyz = Molecule(os.path.join(dirname, "start.xyz"), build_topology=False).xyzs[0].flatten() / bohr2ang
                     read_xyz_success = True
-                except: pass
-            if not read_xyz_success or np.linalg.norm(check_coord - read_xyz) > 1e-8:
-                # print("Raising CheckCoordError")
+                except Exception:
+                    pass
+            if (not read_xyz_success) or np.linalg.norm(check_coord - read_xyz) > 1e-8:
                 raise CheckCoordError
+
         result = {}
         result["energy"] = float(open(os.path.join(dirname, "ase_energy.txt")).readlines()[0].strip())
         result["gradient"] = np.loadtxt(os.path.join(dirname, "ase_gradient.txt")).flatten()
@@ -155,6 +171,7 @@ class EngineASE(Engine):
     def copy_scratch(self, src, dest):
         # this does nothing for ASE for now
         return
+
 
 def parse_args(*args):
     import argparse
@@ -173,6 +190,7 @@ def parse_args(*args):
             args_dict[k] = v
     return args_dict
 
+
 def main():
     args = parse_args(sys.argv[1:])
     M = Molecule(args["input"])[0]
@@ -180,11 +198,67 @@ def main():
     ase_kwargs = args["ase_kwargs"]
     os.environ["OMP_NUM_THREADS"] = "%i" % args["nt"]
     engine = EngineASE.from_calculator_string(M, ase_class_name, **json.loads(ase_kwargs))
-    coords = M.xyzs[0].flatten()*ang2bohr
+    coords = M.xyzs[0].flatten() * ang2bohr
     result = engine.calc_new(coords, '.')
     with open("ase_energy.txt", "w") as f:
         print("% 18.12e\n" % result['energy'], file=f)
     np.savetxt("ase_gradient.txt", result['gradient'].reshape(-1, 3), fmt="% 18.12e")
-        
+
+
 if __name__ == '__main__':
     main()
+
+
+# ============================================================
+# UMA (FairChem) ASE Calculator for use with geomeTRIC --engine ase
+# ============================================================
+if Calculator is not None:
+    class UMAFairChemASE(Calculator):
+        """
+        geomeTRIC --engine ase から JSON 引数だけで初期化できる UMA(Fairchem) Calculator。
+
+        重要:
+          - UMA(特に omol) は charge/spin を atoms.info から参照するため、
+            geomeTRIC 側の charge/mult を atoms.info["charge"], ["spin"] に反映する。
+        """
+        implemented_properties = ["energy", "forces", "free_energy"]
+
+        def __init__(
+            self,
+            model: str = "uma-s-1p1",
+            task_name: str = "omol",
+            device: str | None = "cuda",
+            inference_settings: str = "default",   # "turbo" も可
+            workers: int = 1,
+            charge: int = 0,
+            mult: int = 1,  # spin multiplicity
+            spin: int | None = None,  # 直接 spin 指定したい場合
+            **kwargs,
+        ):
+            if not _HAS_FAIRCHEM:
+                raise EngineError(
+                    "FairChem (fairchem-core) is not available. "
+                    "Install fairchem-core and ensure it is importable."
+                )
+            super().__init__(**kwargs)
+            self.charge = int(charge)
+            self.spin_mult = int(spin if spin is not None else mult)
+
+            predictor = pretrained_mlip.get_predict_unit(
+                model,
+                device=device,
+                inference_settings=inference_settings,
+                workers=workers,
+            )
+            self._calc = FAIRChemCalculator(predictor, task_name=task_name,)
+
+        def calculate(self, atoms=None, properties=("energy", "forces"), system_changes=all_changes):
+            if atoms is None:
+                return
+
+            # UMA(omol) は atoms.info["charge"], ["spin"] を見る（spinは多重度）
+            atoms.info.setdefault("charge", self.charge)
+            atoms.info.setdefault("spin", self.spin_mult)
+
+            self._calc.calculate(atoms, list(properties), system_changes)
+            self.results = dict(self._calc.results)
